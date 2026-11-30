@@ -10,18 +10,15 @@
   const camera = {
     x: world.width / 2,
     y: world.height / 2,
-    zoom: 1,
+    zoom: GAME.SCALE,
   };
 
   let showTrail = true;
-  // How the arrow keys map to steering: 'ship' — relative to the
-  // satellite's nose; 'screen' — fixed screen directions.
-  let controlMode = 'ship';
   const keysDown = new Set();
   const particles = [];
 
   const PARTICLE_LIFE = 30;
-  const PARTICLE_COUNT_PER_FRAME = 3;
+  const PARTICLE_COUNT_PER_FRAME = 4;
   // Trail look: opacity next to the satellite, distance (world units)
   // over which it fades to nothing, and how many opacity bands make up the
   // fade (more bands — smoother fade, a little more drawing work).
@@ -29,16 +26,16 @@
   const TRAIL_FADE_DISTANCE = 3000;
   const TRAIL_FADE_STEPS = 64;
 
-  // The camera is locked to a fixed world scale (no zoom) and simply
-  // follows the ship: the view center is the satellite, so the visible
-  // region is whatever world is around the ship at this scale.
-  const SCALE = 0.5; // screen pixels per world unit, fixed
+  // The camera follows the ship; zoom is controlled by the mouse wheel.
+  const SCALE_MIN = 0.15;
+  const SCALE_MAX = 2.0;
+  const ZOOM_STEP = 1.1; // multiply/divide per wheel notch
 
   // The camera target is the satellite in flying mode and the orbit planet
   // while orbiting. The camera smoothly lerps towards the target each frame
   // so switching between the two feels like a gentle re-focus rather than a
   // jump.
-  const CAMERA_LERP = 0.03; // fraction of the remaining distance per frame
+  const CAMERA_LERP = GAME.CAMERA_LERP; // fraction of the remaining distance per frame
   let camTargetX = world.width / 2;
   let camTargetY = world.height / 2;
 
@@ -57,7 +54,6 @@
     // Lerp the camera towards the target
     camera.x += (camTargetX - camera.x) * CAMERA_LERP;
     camera.y += (camTargetY - camera.y) * CAMERA_LERP;
-    camera.zoom = SCALE;
   }
 
   function resize() {
@@ -435,9 +431,9 @@
       const arScreen = ar * camera.zoom;
       if (arScreen > 5) {
         ctx.save();
-        ctx.strokeStyle = 'rgba(100, 180, 255, 0.35)';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = 'rgba(100, 180, 255, 0.7)';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([10, 6]);
         ctx.beginPath();
         ctx.arc(c.x, c.y, arScreen, 0, Math.PI * 2);
         ctx.stroke();
@@ -537,19 +533,80 @@
     ctx.stroke();
   }
 
+  // Explosion animation when the satellite hits a planet. Lasts ~1 second:
+  // expanding rings, flying debris, and a bright flash that fades out.
+  let crashTime = null;
+  const EXPLOSION_DURATION = 60; // frames (~1s at 60fps)
+
   function drawCrashMarker() {
     if (!sat.crashed || !sat.crashedPlanet) return;
     const p = sat.crashedPlanet;
     const c = toScreen(p.x, p.y);
-    ctx.fillStyle = 'rgba(255, 90, 60, 0.35)';
-    ctx.beginPath();
-    ctx.arc(c.x, c.y, p.r * camera.zoom + 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255, 120, 80, 0.9)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(c.x, c.y, p.r * camera.zoom + 6, 0, Math.PI * 2);
-    ctx.stroke();
+    const planetScreenR = p.r * camera.zoom;
+
+    // Record crash time on first frame
+    if (crashTime === null) crashTime = 0;
+    const t = crashTime; // frames since crash
+    const progress = Math.min(t / EXPLOSION_DURATION, 1); // 0→1
+
+    // Flash (first 10 frames)
+    if (t < 10) {
+      const flashAlpha = 0.8 * (1 - t / 10);
+      const flashR = planetScreenR * (1 + t * 0.3);
+      const grad = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, flashR);
+      grad.addColorStop(0, 'rgba(255, 255, 255, ' + flashAlpha + ')');
+      grad.addColorStop(0.4, 'rgba(255, 200, 80, ' + flashAlpha * 0.6 + ')');
+      grad.addColorStop(1, 'rgba(255, 100, 30, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, flashR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Expanding rings (2-3 rings at different speeds)
+    for (let ring = 0; ring < 3; ring++) {
+      const ringDelay = ring * 8;
+      if (t < ringDelay) continue;
+      const ringT = (t - ringDelay) / (EXPLOSION_DURATION - ringDelay);
+      if (ringT > 1) continue;
+      const ringR = planetScreenR * 0.5 + ringT * (planetScreenR * (2.5 + ring * 0.8));
+      const ringAlpha = (1 - ringT) * 0.7;
+      ctx.strokeStyle = 'rgba(255, ' + (100 + ring * 40) + ', 40, ' + ringAlpha + ')';
+      ctx.lineWidth = 3 * (1 - ringT) + 1;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Debris particles (deterministic based on frame count)
+    const DEBRIS_COUNT = 20;
+    for (let i = 0; i < DEBRIS_COUNT; i++) {
+      // Pseudo-random angle and speed based on index
+      const angle = (i / DEBRIS_COUNT) * Math.PI * 2 + (i * 0.7) % 1;
+      const speed = (3 + (i * 1.3) % 5) * camera.zoom;
+      const dx = Math.cos(angle) * speed * t;
+      const dy = Math.sin(angle) * speed * t;
+      const debrisAlpha = Math.max(0, 1 - progress);
+      if (debrisAlpha <= 0) continue;
+      const size = (2 + (i % 3)) * (1 - progress * 0.5);
+      const hue = 15 + (i % 10) * 5;
+      ctx.globalAlpha = debrisAlpha;
+      ctx.fillStyle = 'hsl(' + hue + ', 100%, ' + (45 + (i % 5) * 10) + '%)';
+      ctx.beginPath();
+      ctx.arc(c.x + dx, c.y + dy, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // After explosion finishes, show a static crash marker
+    if (progress >= 1) {
+      ctx.fillStyle = 'rgba(255, 90, 60, 0.25)';
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, planetScreenR + 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    crashTime++;
   }
 
   // While orbiting, draw a dashed line from the satellite in the direction
@@ -611,55 +668,35 @@
   //        ArrowRight at a=0: local (0,1) → world = (-1, 0)?? No:
   //          world_x = 0*cos0 - 1*sin0 = 0, world_y = 0*sin0 + 1*cos0 = 1 → (0,1)
   //          But nose is +x, right of nose should be +y (down). ✓
-  function currentThrustDir() {
-    // While orbiting, steering is disabled — only Space (break orbit) works.
-    if (SIM.isOrbiting()) return null;
-    let lx = 0;
-    let ly = 0;
-    if (keysDown.has('ArrowUp')) lx += 1;
-    if (keysDown.has('ArrowDown')) lx -= 1;
-    if (keysDown.has('ArrowLeft')) ly -= 1;
-    if (keysDown.has('ArrowRight')) ly += 1;
-    const len = Math.hypot(lx, ly);
-    if (len < 1e-9) return null;
-    const nlx = lx / len;
-    const nly = ly / len;
-    if (controlMode === 'screen') {
-      // Screen axes: "up" is towards the top of the screen, "right" towards
-      // its right edge, whatever the satellite's heading. The camera does
-      // not rotate or flip, so screen axes are world axes with y down.
-      return { x: nly, y: -nlx };
-    }
-    const a = SIM.getAngle();
-    const cos = Math.cos(a);
-    const sin = Math.sin(a);
-    const wx = nlx * cos - nly * sin;
-    const wy = nlx * sin + nly * cos;
-    return { x: wx, y: wy };
-  }
 
+  // Emit engine exhaust particles. The boost engine is active from the
+  // moment of breakOrbit() until the satellite leaves the attraction circle
+  // of the planet it was orbiting (SIM.isEngineActive()). No particles
+  // otherwise.
   function emitThrustParticles() {
-    if (!SIM.isThrusting()) {
+    if (!SIM.isEngineActive() || sat.crashed || SIM.isEscaped() || SIM.isWon()) {
       particles.length = 0;
       return;
     }
-    // thrustDir stores the exhaust direction (opposite to acceleration)
-    const dir = SIM.getThrustDir();
+    const v = SIM.getSatellite();
+    const speed = Math.hypot(v.vx, v.vy);
+    if (speed < 1) return;
+    // Exhaust is opposite to velocity
+    const ex = -v.vx / speed;
+    const ey = -v.vy / speed;
     const c = toScreen(sat.x, sat.y);
-    const ex = dir.x;
-    const ey = dir.y;
     for (let i = 0; i < PARTICLE_COUNT_PER_FRAME; i++) {
-      const spread = (Math.random() - 0.5) * 0.6;
+      const spread = (Math.random() - 0.5) * 0.8;
       const cos = Math.cos(spread);
       const sin = Math.sin(spread);
       const px = ex * cos - ey * sin;
       const py = ex * sin + ey * cos;
-      const speed = (1.5 + Math.random() * 2.5) * camera.zoom;
+      const speed2 = (2 + Math.random() * 3) * camera.zoom;
       particles.push({
-        x: c.x + ex * 12,
-        y: c.y + ey * 12,
-        vx: px * speed,
-        vy: py * speed,
+        x: c.x + ex * 14,
+        y: c.y + ey * 14,
+        vx: px * speed2,
+        vy: py * speed2,
         life: PARTICLE_LIFE,
       });
     }
@@ -750,12 +787,13 @@
     const h = canvas.height / dpr;
     const isWon = SIM.isWon();
     const isEscaped = SIM.isEscaped();
+    const mobile = isMobile();
     // Dark overlay
     ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
     ctx.fillRect(0, 0, w, h);
     // Panel
-    const pw = Math.min(420, w - 40);
-    const ph = 200;
+    const pw = Math.min(360, w - 20);
+    const ph = mobile ? 160 : 200;
     const px = (w - pw) / 2;
     const py = (h - ph) / 2;
     ctx.fillStyle = 'rgba(15, 20, 40, 0.95)';
@@ -769,14 +807,12 @@
     ctx.stroke();
     // Title
     ctx.fillStyle = 'rgba(220, 200, 255, 0.95)';
-    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.font = 'bold ' + (mobile ? 20 : 24) + 'px system-ui, sans-serif';
     ctx.textAlign = 'center';
     if (isWon) {
-      ctx.fillText('Успешное прохождение!', w / 2, py + 40);
-    } else if (isEscaped) {
-      ctx.fillText('Полёт завершён', w / 2, py + 40);
+      ctx.fillText('Успешное прохождение!', w / 2, py + (mobile ? 35 : 40));
     } else {
-      ctx.fillText('Полёт завершён', w / 2, py + 40);
+      ctx.fillText('Полёт завершён', w / 2, py + (mobile ? 35 : 40));
     }
     // Stats
     const collected = SIM.getCollected();
@@ -784,66 +820,64 @@
     const elapsed = SIM.getElapsed();
     const mins = Math.floor(elapsed / 60);
     const secs = Math.floor(elapsed % 60);
-    ctx.font = '18px system-ui, sans-serif';
+    ctx.font = (mobile ? 15 : 18) + 'px system-ui, sans-serif';
     ctx.fillStyle = 'rgba(180, 200, 230, 0.9)';
+    const lineY = mobile ? py + 65 : py + 80;
     if (isWon) {
-      ctx.fillText('Все космонавты спасены!', w / 2, py + 80);
+      ctx.fillText('Все космонавты спасены!', w / 2, lineY);
     } else if (isEscaped) {
-      ctx.fillText('Спутник улетел за пределы мира', w / 2, py + 80);
+      ctx.fillText('Спутник улетел за пределы мира', w / 2, lineY);
     } else {
-      ctx.fillText('Спутник упал на планету', w / 2, py + 80);
+      ctx.fillText('Спутник упал на планету', w / 2, lineY);
     }
-    ctx.fillText('Космонавты: ' + collected + ' / ' + total +
-      '   Время: ' + mins + ':' + String(secs).padStart(2, '0'), w / 2, py + 110);
+    const statsY = mobile ? py + 90 : py + 110;
+    ctx.fillText('Космонавты: ' + collected + '/' + total +
+      '  Время: ' + mins + ':' + String(secs).padStart(2, '0'), w / 2, statsY);
     // Prompt
     ctx.fillStyle = 'rgba(255, 220, 100, 0.9)';
-    ctx.font = '14px system-ui, sans-serif';
-    ctx.fillText('Нажмите любую клавишу для нового полёта', w / 2, py + ph - 25);
+    ctx.font = (mobile ? 12 : 14) + 'px system-ui, sans-serif';
+    const promptText = mobile ? 'Коснитесь экрана для нового полёта' : 'Нажмите любую клавишу для нового полёта';
+    ctx.fillText(promptText, w / 2, py + ph - (mobile ? 20 : 25));
     ctx.textAlign = 'left';
   }
 
   function drawHud() {
     const speed = SIM.speed();
-    ctx.font = '13px system-ui, sans-serif';
+    const mobile = isMobile();
+    const fontSize = mobile ? 11 : 13;
+    const bottomY = mobile ? window.innerHeight - 14 : window.innerHeight - 16;
+    ctx.font = fontSize + 'px system-ui, sans-serif';
     if (sat.crashed) {
       ctx.fillStyle = 'rgba(255, 120, 80, 0.95)';
-      ctx.fillText('Спутник упал на планету — полёт завершён. Нажмите любую клавишу для сброса.', 16, window.innerHeight - 16);
+      ctx.fillText(mobile ? 'Упал на планету' : 'Спутник упал на планету — полёт завершён. Нажмите любую клавишу для сброса.', 12, bottomY);
     } else if (SIM.isEscaped()) {
       ctx.fillStyle = 'rgba(255, 200, 80, 0.95)';
-      ctx.fillText('Спутник улетел за пределы мира — полёт завершён. Нажмите любую клавишу для сброса.', 16, window.innerHeight - 16);
+      ctx.fillText(mobile ? 'Улетел за пределы мира' : 'Спутник улетел за пределы мира — полёт завершён. Нажмите любую клавишу для сброса.', 12, bottomY);
     } else if (SIM.isWon()) {
       ctx.fillStyle = 'rgba(80, 220, 120, 0.95)';
-      ctx.fillText('Все космонавты спасены! Нажмите любую клавишу для нового полёта.', 16, window.innerHeight - 16);
+      ctx.fillText(mobile ? 'Все спасены!' : 'Все космонавты спасены! Нажмите любую клавишу для нового полёта.', 12, bottomY);
     } else {
       ctx.fillStyle = 'rgba(180, 200, 225, 0.85)';
       const elapsed = SIM.getElapsed();
       const mins = Math.floor(elapsed / 60);
       const secs = Math.floor(elapsed % 60);
-      let line = 'Скорость: ' + speed.toFixed(1) + ' ед/с   Время: ' + mins + ':' + String(secs).padStart(2, '0');
+      let line = 'Z:' + camera.zoom.toFixed(2) + '  T:' + mins + ':' + String(secs).padStart(2, '0');
       if (SIM.isOrbiting()) {
-        line += '   [Орбита: r=' + SIM.getOrbitRadius().toFixed(0) + ', ПРОБЕЛ — оторваться]';
+        line += '  r=' + SIM.getOrbitRadius().toFixed(0);
       }
-      ctx.fillText(line, 16, window.innerHeight - 16);
+      ctx.fillText(line, 12, bottomY);
     }
     drawAstronautCounter();
   }
 
-  // One fixed simulation tick (SIM.TICK seconds of game time): thrust,
-  // physics, fuel and exhaust particles all advance by the same amount.
+  // One fixed simulation tick (SIM.TICK seconds of game time):
+  // physics and exhaust particles all advance by the same amount.
   function tick() {
     if (!sat.crashed && !SIM.isEscaped() && !SIM.isWon()) {
       if (keysDown.has(' ') && SIM.isOrbiting()) {
         SIM.breakOrbit();
       }
-      const dir = currentThrustDir();
-      if (dir) {
-        SIM.thrust(dir.x, dir.y);
-      } else {
-        SIM.setThrustDir(null);
-      }
       SIM.step();
-    } else {
-      SIM.setThrustDir(null);
     }
     emitThrustParticles();
     updateParticles();
@@ -884,6 +918,7 @@
     }
     drawParticles();
     drawHud();
+    drawTouchControls();
     drawGameOver();
     requestAnimationFrame(frame);
   }
@@ -892,6 +927,7 @@
 
   document.getElementById('btnReset').addEventListener('click', () => {
     SIM.resetSatellite();
+    crashTime = null;
     camera.x = sat.x;
     camera.y = sat.y;
     camTargetX = sat.x;
@@ -900,6 +936,7 @@
 
   document.getElementById('btnPlanets').addEventListener('click', () => {
     SIM.randomizePlanets();
+    crashTime = null;
     camera.x = sat.x;
     camera.y = sat.y;
     camTargetX = sat.x;
@@ -908,9 +945,112 @@
 
   window.addEventListener('resize', resize);
 
+  window.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.deltaY < 0) {
+      camera.zoom = Math.min(SCALE_MAX, camera.zoom * ZOOM_STEP);
+    } else {
+      camera.zoom = Math.max(SCALE_MIN, camera.zoom / ZOOM_STEP);
+    }
+  }, { passive: false });
+
+  // --- Touch controls (mobile) ---
+  let breakBtnActive = false;
+
+  // Pinch zoom state
+  let pinchDist = 0;
+
+  function isMobile() {
+    return window.innerWidth < 768 || 'ontouchstart' in window;
+  }
+
+  function getBreakBtnPos() {
+    const h = window.innerHeight;
+    const w = window.innerWidth;
+    return { x: w - 60, y: h - 60, r: 36 };
+  }
+
+  function drawTouchControls() {
+    if (!isMobile()) return;
+    // Break-orbit button (bottom-right), only visible when orbiting
+    if (SIM.isOrbiting()) {
+      const bp = getBreakBtnPos();
+      ctx.fillStyle = breakBtnActive ? 'rgba(255, 160, 60, 0.7)' : 'rgba(255, 160, 60, 0.35)';
+      ctx.strokeStyle = 'rgba(255, 200, 100, 0.6)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(bp.x, bp.y, bp.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(255, 240, 200, 0.9)';
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('ОРБИТА', bp.x, bp.y - 4);
+      ctx.font = '10px system-ui, sans-serif';
+      ctx.fillText('выход', bp.x, bp.y + 10);
+      ctx.textAlign = 'left';
+    }
+  }
+
+  // Touch events
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    for (const touch of e.changedTouches) {
+      const tx = touch.clientX;
+      const ty = touch.clientY;
+      // Break button check
+      const bp = getBreakBtnPos();
+      if (SIM.isOrbiting() && Math.hypot(tx - bp.x, ty - bp.y) < bp.r + 10) {
+        breakBtnActive = true;
+        keysDown.add(' ');
+      }
+    }
+    // Pinch: if two touches, record initial distance
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchDist = Math.hypot(dx, dy);
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchmove', (e) => {
+    e.preventDefault();
+    // Pinch zoom
+    if (e.touches.length === 2 && pinchDist > 0) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 10) {
+        const ratio = dist / pinchDist;
+        camera.zoom = Math.max(SCALE_MIN, Math.min(SCALE_MAX, camera.zoom * ratio));
+        pinchDist = dist;
+      }
+    }
+  }, { passive: false });
+
+  canvas.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    if (breakBtnActive) {
+      breakBtnActive = false;
+      keysDown.delete(' ');
+    }
+    pinchDist = 0;
+    // If game is over, any touch restarts
+    if (sat.crashed || SIM.isEscaped() || SIM.isWon()) {
+      SIM.resetSatellite();
+      crashTime = null;
+      camera.x = sat.x;
+      camera.y = sat.y;
+      camTargetX = sat.x;
+      camTargetY = sat.y;
+      keysDown.clear();
+    }
+  }, { passive: false });
+
   window.addEventListener('keydown', (e) => {
     if (sat.crashed || SIM.isEscaped() || SIM.isWon()) {
       SIM.resetSatellite();
+      crashTime = null;
       camera.x = sat.x;
       camera.y = sat.y;
       camTargetX = sat.x;
@@ -918,15 +1058,15 @@
       keysDown.clear();
       return;
     }
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+    if (e.key === ' ') {
       e.preventDefault();
-      keysDown.add(e.key);
+      keysDown.add(' ');
     }
   });
 
   window.addEventListener('keyup', (e) => {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
-      keysDown.delete(e.key);
+    if (e.key === ' ') {
+      keysDown.delete(' ');
     }
   });
 

@@ -4,40 +4,33 @@ const SIM = (() => {
   const DT = 1 / 240;
   const SUBSTEPS = 4;
   const TICK = DT * SUBSTEPS;
-  const PLANET_MIN_R = 16;
-  const PLANET_MAX_R = 42;
-  const PLANET_COLORS = ['#e8b04b', '#6fb3e8', '#d97b6c', '#8fd6a4', '#c79be0'];
-  const MAX_TRAIL = 4000;
 
-  // The satellite's speed magnitude is ALWAYS constant — it never
-  // accelerates or decelerates. Arrows change direction, not speed.
-  const SPEED = 400; // units per second
-  // Maximum angular velocity in orbit: 1 revolution per 3 seconds.
-  // If the orbit radius is so small that SPEED would give a higher angular
-  // velocity, the linear speed is reduced to orbitR * MAX_OMEGA.
-  const MAX_OMEGA = 2 * Math.PI / 3; // rad/s (period = 3 s)
+  // Все настраиваемые значения — в src/settings.js (объект GAME).
+  const SPEED = GAME.SPEED;
+  const MAX_OMEGA = GAME.MAX_OMEGA;
+  const ATTRACTION_MULT = GAME.ATTRACTION_MULT;
 
-  // Each planet's attraction circle radius is a multiple of its visible
-  // radius. When the satellite passes close enough (the closest-approach
-  // point is inside this circle) it is captured into orbit.
-  const ATTRACTION_MULT = 16; // attractionR = ATTRACTION_MULT * planet.r
-
-  const FUEL_MAX = 100;
-  const FUEL_BURN_PER_SECOND = 15;
-  const FUEL_REGEN_PER_SECOND = 0.15;
+  const FUEL_MAX = GAME.FUEL_MAX;
+  const FUEL_BURN_PER_SECOND = GAME.FUEL_BURN_PER_SECOND;
+  const FUEL_REGEN_PER_SECOND = GAME.FUEL_REGEN_PER_SECOND;
   const FUEL_BURN_PER_TICK = FUEL_BURN_PER_SECOND * TICK;
   const FUEL_REGEN_PER_TICK = FUEL_REGEN_PER_SECOND * TICK;
 
-  const ASTRONAUT_COUNT = 5;
-  const ASTRONAUT_RADIUS = 18;
-  const ASTRONAUT_ORBIT_R = 180;
-  const ASTRONAUT_ORBIT_SPEED = 1.5;
+  const ASTRONAUT_COUNT = GAME.ASTRONAUT_COUNT;
+  const ASTRONAUT_RADIUS = GAME.ASTRONAUT_RADIUS;
+  const ASTRONAUT_ORBIT_R = GAME.ASTRONAUT_ORBIT_R;
+  const ASTRONAUT_ORBIT_SPEED = GAME.ASTRONAUT_ORBIT_SPEED;
 
-  // Старт — справа от центра мира, летит вправо на крейсерской скорости.
-  const LAUNCH_X = 1700;
-  const LAUNCH_Y = 600;
+  const LAUNCH_X = GAME.LAUNCH_X;
+  const LAUNCH_Y = GAME.LAUNCH_Y;
   const LAUNCH_VX = SPEED;
   const LAUNCH_VY = 0;
+
+  const PLANET_COUNT = GAME.PLANET_COUNT;
+  const PLANET_MIN_R = GAME.PLANET_MIN_R;
+  const PLANET_MAX_R = GAME.PLANET_MAX_R;
+  const PLANET_COLORS = ['#e8b04b', '#6fb3e8', '#d97b6c', '#8fd6a4', '#c79be0'];
+  const MAX_TRAIL = 4000;
 
   const world = {
     width: 6000,
@@ -47,7 +40,7 @@ const SIM = (() => {
     astronauts: [],
   };
 
-  const PLANET_COUNT = 12;
+  const PLANET_MIN_DIST = GAME.PLANET_MIN_DIST_FACTOR * (world.width + world.height);
 
   const satellite = {
     x: 0,
@@ -76,15 +69,17 @@ const SIM = (() => {
   let collected = 0;
   let elapsed = 0;
   let fuelUnlimited = false;
-  // Planet index to ignore for re-capture after breakOrbit. Reset when the
-  // satellite leaves that planet's attraction circle.
-  let ignoredPlanet = -1;
+  // Index of the most recently orbited planet (to prevent immediate
+  // re-capture). Cleared when the satellite is captured by a different
+  // planet or on reset.
+  let lastOrbitedPlanet = -1;
+  // Engine boost: active from breakOrbit() until the satellite leaves the
+  // attraction circle of the planet it was orbiting.
+  let engineActive = false;
 
   function rand(min, max) {
     return min + Math.random() * (max - min);
   }
-
-  const PLANET_MIN_DIST = 0.02 * (world.width + world.height); // 192
 
   function spawnPlanet() {
     const r = rand(PLANET_MIN_R, PLANET_MAX_R);
@@ -123,7 +118,7 @@ const SIM = (() => {
 
   function makeStars() {
     const stars = [];
-    const count = Math.round((world.width * world.height) / 4000);
+    const count = Math.round((world.width * world.height) / 2000000);
     for (let i = 0; i < count; i++) {
       stars.push({
         x: rand(0, world.width),
@@ -186,25 +181,30 @@ const SIM = (() => {
     const cross = dx * satellite.vy - dy * satellite.vx;
     satellite.orbitDir = cross >= 0 ? 1 : -1;
     satellite.state = 'orbiting';
+    // Clear the last-orbited block: the satellite is now orbiting a
+    // different planet, so the previous one is no longer "recent".
+    lastOrbitedPlanet = -1;
+    engineActive = false;
   }
 
   // In FLYING mode, check if the satellite is inside any planet's
   // attraction circle AND is at or past the closest-approach point
-  // (radial velocity >= 0). If so, capture into orbit. The planet just
-  // broken from (ignoredPlanet) is skipped until the satellite leaves its
-  // attraction circle. Returns true if captured.
+  // (radial velocity >= 0). If so, capture into orbit. The most recently
+  // orbited planet (lastOrbitedPlanet) is skipped to prevent immediate
+  // re-capture. Returns true if captured.
   function checkFlyingCapture() {
-    // Clear the ignore flag once the satellite has left the ignored
-    // planet's attraction circle.
-    if (ignoredPlanet >= 0) {
-      const ip = world.planets[ignoredPlanet];
-      if (ip) {
-        const d = Math.hypot(satellite.x - ip.x, satellite.y - ip.y);
-        if (d >= attractionRadius(ip)) {
-          ignoredPlanet = -1;
+    // Deactivate the boost engine once the satellite leaves the attraction
+    // circle of the planet it was orbiting.
+    if (engineActive && lastOrbitedPlanet >= 0) {
+      const p = world.planets[lastOrbitedPlanet];
+      if (p) {
+        const dx = satellite.x - p.x;
+        const dy = satellite.y - p.y;
+        if (Math.hypot(dx, dy) >= attractionRadius(p)) {
+          engineActive = false;
         }
       } else {
-        ignoredPlanet = -1;
+        engineActive = false;
       }
     }
 
@@ -212,7 +212,7 @@ const SIM = (() => {
     let bestRatio = Infinity;
 
     for (let i = 0; i < world.planets.length; i++) {
-      if (i === ignoredPlanet) continue;
+      if (i === lastOrbitedPlanet) continue;
       const p = world.planets[i];
       const ar = attractionRadius(p);
       const dx = satellite.x - p.x;
@@ -263,7 +263,8 @@ const SIM = (() => {
     satellite.orbitR = 0;
     satellite.orbitAngle = 0;
     satellite.orbitDir = 1;
-    ignoredPlanet = -1;
+    lastOrbitedPlanet = -1;
+    engineActive = false;
     updateAngle();
   }
 
@@ -317,7 +318,8 @@ const SIM = (() => {
     satellite.orbitR = 0;
     satellite.orbitAngle = 0;
     satellite.orbitDir = 1;
-    ignoredPlanet = -1;
+    lastOrbitedPlanet = -1;
+    engineActive = false;
     updateAngle();
   }
 
@@ -392,7 +394,10 @@ const SIM = (() => {
     satellite.vx = dx * SPEED;
     satellite.vy = dy * SPEED;
     satellite.state = 'flying';
-    ignoredPlanet = satellite.orbitPlanet;
+    if (satellite.orbitPlanet >= 0) {
+      lastOrbitedPlanet = satellite.orbitPlanet;
+      engineActive = true;
+    }
     satellite.orbitPlanet = -1;
     updateAngle();
     return true;
@@ -550,6 +555,7 @@ const SIM = (() => {
   function isThrusting() {
     return satellite.thrustDir !== null && satellite.fuel > 0 && !satellite.crashed;
   }
+  function isEngineActive() { return engineActive; }
   function isEngineCut() { return satellite.engineCut; }
   function getThrustDir() { return satellite.thrustDir; }
   function getAngle() { return satellite.angle; }
@@ -580,7 +586,7 @@ const SIM = (() => {
     init, randomizePlanets, placeSatellite, resetSatellite,
     thrust, setThrustDir, step, breakOrbit,
     speed, isCrashed, isEscaped, isWon, isConsumed,
-    getFuel, getFuelMax, isThrusting, isEngineCut,
+    getFuel, getFuelMax, isThrusting, isEngineCut, isEngineActive,
     getThrustDir, getAngle,
     getAstronauts, getCollected, getTotalAstronauts, getElapsed,
     getWorld, getSatellite, getBlackHole, getBlackHoleMass,

@@ -37,6 +37,7 @@
     padding: 7px 12px;
     font-size: 13px;
     cursor: pointer;
+    touch-action: manipulation;
   }
   #panel button:hover {
     background: #1a2c50;
@@ -45,6 +46,17 @@
   #panel button.active {
     background: #23406f;
     border-color: #5b7fc4;
+  }
+  @media (max-width: 767px) {
+    #panel {
+      left: 8px;
+      top: 8px;
+      gap: 6px;
+    }
+    #panel button {
+      padding: 6px 8px;
+      font-size: 11px;
+    }
   }
   #help {
     position: fixed;
@@ -69,6 +81,7 @@
   <button id="btnPlanets" title="Новое случайное расположение планет">Новое расположение планет</button>
 </div>
 </div>
+<script src="src/settings.js"></script>
 <script src="src/simulation.js"></script>
 <script src="src/main.js"></script>
 </body>

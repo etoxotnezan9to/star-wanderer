@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 
+const settingsCode = fs.readFileSync(new URL('./src/settings.js', import.meta.url), 'utf8');
 const code = fs.readFileSync(new URL('./src/simulation.js', import.meta.url), 'utf8');
 const sandbox = {
   console,
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
 };
 vm.createContext(sandbox);
-vm.runInContext(code + '\nthis.__SIM = SIM;', sandbox);
+vm.runInContext(settingsCode + '\n' + code + '\nthis.__SIM = SIM; this.__GAME = GAME;', sandbox);
 const SIM = sandbox.__SIM;
+const GAME = sandbox.__GAME;
 
 let failures = 0;
 function check(name, cond) {
@@ -43,6 +45,7 @@ check('pairwise planet distance >= ' + PLANET_MIN_DIST,
 // Test 2: satellite speed is always constant
 {
   SIM.init();
+  for (const p of w.planets) { p.x += 20000; p.y += 20000; }
   const s = SIM.getSatellite();
   check('launch speed equals SPEED constant',
     Math.abs(Math.hypot(s.vx, s.vy) - SPEED) < 1e-9);
